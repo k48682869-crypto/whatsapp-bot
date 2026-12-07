@@ -1,11 +1,19 @@
-# -*- coding: utf-8 -*-
+*- coding: utf-8 -*-
 """
-بوت واتساب ذكي  |  WhatsApp Cloud API + Google Gemini  |  نسخة Vercel
-=====================================================================
+بوت واتساب ذكي  |  WhatsApp Cloud API + مزوّد ذكاء اصطناعي مجاني  |  نسخة Vercel
+================================================================================
 دي النسخة اللي بتشتغل على فيرسل (سيرفر مجاني)، مش على كمبيوتر.
 ملف واحد بيشتغل كـ Flask app، وفيرسل بيلاقي فيه المتغير app ويشغّله لوحده.
 
 المسار اللي ميتا بتكلمه:  /webhook   (GET للتحقق و POST للرسايل)
+
+المزوّد بيتحدد من متغير AI_PROVIDER، وله 3 اختيارات:
+    groq        -> مجاني، مفيش كارت ولا تليفون (ده الافتراضي لو GROQ_API_KEY موجود)
+    gemini      -> جوجل (لو مفتاح جوجل اشتغل معاك)
+    openrouter  -> مجاني كمان (50 رسالة في اليوم)
+
+لو AI_PROVIDER مش مكتوب، الكود بيختار أول مزوّد عنده مفتاح بالترتيب:
+    groq ثم gemini ثم openrouter
 
 كل المفاتيح بتيجي من Environment Variables في فيرسل. مفيش أي سر مكتوب هنا.
 مفيش ذاكرة: كل رسالة بتترد عليها لوحدها (السيرفر المجاني مش بيحتفظ بحالة).
@@ -20,17 +28,41 @@ from flask import Flask, Response, request
 app = Flask(__name__)
 
 # ---------------------------------------------------------------------------
-# الإعدادات (نفس أسماء المتغيرات اللي في ملف .env بتاع النسخة القديمة)
+# 1) الإعدادات (نفس أسماء المتغيرات اللي في النسخة القديمة)
 # ---------------------------------------------------------------------------
 WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "").strip()
 PHONE_NUMBER_ID = os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "").strip()
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "").strip()
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-THINKING_LEVEL = os.environ.get("THINKING_LEVEL", "minimal").strip()
 GRAPH_VERSION = os.environ.get("GRAPH_VERSION", "v26.0").strip()
 BOT_NAME = os.environ.get("BOT_NAME", "مساعدي").strip()
+try:
+    MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "1024") or 1024)
+except ValueError:
+    MAX_OUTPUT_TOKENS = 1024
+
+# --- المزوّد: أي واحد فيهم هتستخدم ---
+AI_PROVIDER = os.environ.get("AI_PROVIDER", "").strip().lower()
+
+# Groq (مجاني: مفيش كارت ومفيش تحقق برقم تليفون)
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+GROQ_REASONING_EFFORT = os.environ.get("GROQ_REASONING_EFFORT", "low").strip()
+
+# Google Gemini (نفس اللي كان قبل كده)
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+THINKING_LEVEL = os.environ.get("THINKING_LEVEL", "minimal").strip()
+
+# OpenRouter (مجاني برضه، بس 50 رسالة في اليوم)
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "openrouter/free").strip()
+
+PROVIDERS = {
+    "groq": ("GROQ_API_KEY", GROQ_API_KEY),
+    "gemini": ("GEMINI_API_KEY", GEMINI_API_KEY),
+    "openrouter": ("OPENROUTER_API_KEY", OPENROUTER_API_KEY),
+}
 
 SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT", "").strip() or (
     f"انت {BOT_NAME}، بوت واتساب ذكي. اتكلم مصري بسيط وودود. "
@@ -40,8 +72,36 @@ SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT", "").strip() or (
     "ومتخمنش. متقولش إنك ChatGPT ولا Gemini."
 )
 
+
+def pick_provider() -> str:
+    """بيحدد المزوّد اللي هيشتغل: AI_PROVIDER لو مكتوب، وإلا أول واحد عنده مفتاح."""
+    if AI_PROVIDER in PROVIDERS:
+        return AI_PROVIDER
+    if AI_PROVIDER:
+        print(f"⚠️  AI_PROVIDER={AI_PROVIDER} مش معروف، هختار تلقائي")
+    for name in ("groq", "gemini", "openrouter"):
+        if PROVIDERS[name][1]:
+            return name
+    return ""
+
+
+def missing_settings():
+    """أي متغيرات ناقصة عشان البوت يشتغل."""
+    missing = []
+    if not WHATSAPP_TOKEN:
+        missing.append("WHATSAPP_TOKEN")
+    if not PHONE_NUMBER_ID:
+        missing.append("WHATSAPP_PHONE_NUMBER_ID")
+    if not VERIFY_TOKEN:
+        missing.append("VERIFY_TOKEN")
+    provider = pick_provider()
+    if not provider:
+        missing.append("GROQ_API_KEY (أو GEMINI_API_KEY أو OPENROUTER_API_KEY)")
+    return missing
+
+
 # ---------------------------------------------------------------------------
-# منع تكرار الرد على نفس الرسالة لو ميتا بعتتها أكتر من مرة
+# 2) منع تكرار الرد على نفس الرسالة لو ميتا بعتتها أكتر من مرة
 # (ذاكرة العملية الواحدة بس: لو فيرسل شغّل نسخة تانية، مش هتعرف. أفضل حل ممكن
 #  من غير حساب إضافي ولا قاعدة بيانات مدفوعة.)
 # ---------------------------------------------------------------------------
@@ -65,9 +125,99 @@ def already_seen(message_id: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Gemini
+# 3) الذكاء الاصطناعي
 # ---------------------------------------------------------------------------
-def ask_ai(text: str):
+def _print_http_error(provider: str, status: int, body: str) -> None:
+    print(f"⚠️  {provider} رجّع خطأ {status}: {body[:400]}")
+    if status in (401, 403):
+        print(f"   ↳ المفتاح غلط أو منتهي. اعمل مفتاح جديد وحطه في {PROVIDERS[provider][0]}.")
+    elif status == 429:
+        print("   ↳ وصلت لحد الاستخدام المجاني. استنى شوية (أو بكرة) وجرب تاني.")
+    elif status == 404:
+        print("   ↳ اسم الموديل غلط أو اتشال. غيّر اسم الموديل في متغيرات فيرسل.")
+    elif status == 400:
+        print("   ↳ الطلب نفسه فيه مشكلة (غالباً اسم الموديل أو عدد التوكنز).")
+
+
+def _openai_style_chat(provider: str, url: str, api_key: str, body: dict, extra_headers=None):
+    """بيرد على أي API شغال بنفس شكل OpenAI (Groq و OpenRouter)."""
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    try:
+        resp = requests.post(url, headers=headers, json=body, timeout=45)
+    except requests.RequestException as exc:
+        print(f"⚠️  مشكلة في الاتصال بـ {provider}: {exc}")
+        return None
+
+    if resp.status_code != 200:
+        _print_http_error(provider, resp.status_code, resp.text)
+        return None
+
+    try:
+        choices = resp.json().get("choices") or []
+        message = choices[0].get("message") or {}
+        answer = (message.get("content") or "").strip()
+    except (ValueError, KeyError, IndexError, AttributeError) as exc:
+        print(f"⚠️  رد غير متوقع من {provider}: {exc}")
+        return None
+
+    return answer or None
+
+
+def ask_groq(text: str):
+    if not GROQ_API_KEY:
+        print("❌ ناقص GROQ_API_KEY في متغيرات فيرسل")
+        return None
+
+    body = {
+        "model": GROQ_MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": text},
+        ],
+        "max_completion_tokens": MAX_OUTPUT_TOKENS,
+        "temperature": 0.7,
+    }
+    # موديلات gpt-oss بتفكر قبل ما ترد؛ "low" بتخلي الرد أسرع وأرخص للشات.
+    if "gpt-oss" in GROQ_MODEL:
+        body["reasoning_effort"] = GROQ_REASONING_EFFORT or "low"
+
+    return _openai_style_chat(
+        "groq",
+        "https://api.groq.com/openai/v1/chat/completions",
+        GROQ_API_KEY,
+        body,
+    )
+
+
+def ask_openrouter(text: str):
+    if not OPENROUTER_API_KEY:
+        print("❌ ناقص OPENROUTER_API_KEY في متغيرات فيرسل")
+        return None
+
+    body = {
+        "model": OPENROUTER_MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": text},
+        ],
+        "max_tokens": MAX_OUTPUT_TOKENS,
+        "temperature": 0.7,
+    }
+    return _openai_style_chat(
+        "openrouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+        OPENROUTER_API_KEY,
+        body,
+        extra_headers={"X-Title": BOT_NAME},
+    )
+
+
+def ask_gemini(text: str):
     if not GEMINI_API_KEY:
         print("❌ ناقص GEMINI_API_KEY في متغيرات فيرسل")
         return None
@@ -80,7 +230,7 @@ def ask_ai(text: str):
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": text}]}],
         "generationConfig": {
-            "maxOutputTokens": 1024,
+            "maxOutputTokens": MAX_OUTPUT_TOKENS,
             "thinkingConfig": {"thinkingLevel": THINKING_LEVEL},
         },
     }
@@ -99,7 +249,7 @@ def ask_ai(text: str):
         return None
 
     if resp.status_code != 200:
-        print(f"⚠️  Gemini رجّع خطأ {resp.status_code}: {resp.text[:400]}")
+        _print_http_error("gemini", resp.status_code, resp.text)
         return None
 
     try:
@@ -115,8 +265,21 @@ def ask_ai(text: str):
     return answer or None
 
 
+def ask_ai(text: str):
+    """بيختار المزوّد ويسأله."""
+    provider = pick_provider()
+    if provider == "groq":
+        return ask_groq(text)
+    if provider == "gemini":
+        return ask_gemini(text)
+    if provider == "openrouter":
+        return ask_openrouter(text)
+    print("❌ مفيش مزوّد متظبط: ضيف GROQ_API_KEY (أو GEMINI_API_KEY أو OPENROUTER_API_KEY)")
+    return None
+
+
 # ---------------------------------------------------------------------------
-# واتساب
+# 4) واتساب
 # ---------------------------------------------------------------------------
 def split_text(text: str, limit: int = 3800):
     if len(text) <= limit:
@@ -172,25 +335,18 @@ def send_whatsapp(to: str, text: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# المسارات
+# 5) المسارات
 # ---------------------------------------------------------------------------
 @app.route("/", methods=["GET"])
 def home():
-    missing = [
-        name
-        for name, value in [
-            ("WHATSAPP_TOKEN", WHATSAPP_TOKEN),
-            ("WHATSAPP_PHONE_NUMBER_ID", PHONE_NUMBER_ID),
-            ("VERIFY_TOKEN", VERIFY_TOKEN),
-            ("GEMINI_API_KEY", GEMINI_API_KEY),
-        ]
-        if not value
-    ]
+    missing = missing_settings()
+    provider = pick_provider() or "مش متحدد"
     if missing:
         return Response(
-            "البوت شغال، بس ناقص متغيرات: " + "، ".join(missing), mimetype="text/plain"
+            f"البوت شغال، المزوّد: {provider}، بس ناقص متغيرات: " + "، ".join(missing),
+            mimetype="text/plain",
         )
-    return Response(f"البوت شغال ✅ ({BOT_NAME})", mimetype="text/plain")
+    return Response(f"البوت شغال ✅ ({BOT_NAME} — {provider})", mimetype="text/plain")
 
 
 @app.route("/webhook", methods=["GET"])
@@ -247,4 +403,5 @@ def receive_webhook():
 
 
 if __name__ == "__main__":
+    print(f"▶️  المزوّد: {pick_provider() or 'مش متحدد'}")
     app.run(host="127.0.0.1", port=int(os.environ.get("PORT", "5000")))
