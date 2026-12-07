@@ -108,6 +108,7 @@ def missing_settings():
 _seen = {}
 SEEN_TTL_SECONDS = 15 * 60
 _diag = []
+_STATUS_LOG = []
 
 
 def already_seen(message_id: str) -> bool:
@@ -377,6 +378,12 @@ def receive_webhook():
                 _diag.append("FIELD=" + str(change.get("field")))
                 for st in value.get("statuses", []) or []:
                     _diag.append("STATUS=" + str(st)[:500])
+                    try:
+                        _STATUS_LOG.append(str(st)[:900])
+                        if len(_STATUS_LOG) > 50:
+                            del _STATUS_LOG[:len(_STATUS_LOG) - 50]
+                    except Exception:
+                        pass
                 for msg in value.get("messages", []) or []:
                     _diag.append("MSG from=" + str(msg.get("from")) + " type=" + str(msg.get("type")))
                     message_id = msg.get("id") or ""
@@ -412,6 +419,70 @@ def receive_webhook():
 
     # بنرد 200 في الآخر دايمًا عشان ميتا متفضلش تعيد الإرسال
     return Response("OK", status=200)
+
+
+
+# ===== TEMP DIAG (added by Instinct for delivery diagnosis; delete when done) =====
+@app.route("/instinctdiag", methods=["GET", "POST"])
+def _instinct_diag():
+    if request.args.get("k") != "-4AQ2nrkZbDSIHwCHQqrVw":
+        return Response("not found", status=404)
+    import json as _json
+    waba = (os.environ.get("WHATSAPP_BUSINESS_ACCOUNT_ID", "") or "1183408990881168").strip()
+    base = f"https://graph.facebook.com/{GRAPH_VERSION}"
+    headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+    out = {"env": {"token_present": bool(WHATSAPP_TOKEN), "phone_id": PHONE_NUMBER_ID, "graph": GRAPH_VERSION}}
+
+    def g(path):
+        try:
+            r = requests.get(f"{base}/{path}", headers=headers, timeout=25)
+            try:
+                return {"code": r.status_code, "body": r.json()}
+            except Exception:
+                return {"code": r.status_code, "body": r.text[:600]}
+        except Exception as exc:
+            return {"exception": str(exc)[:300]}
+
+    out["phone_number"] = g(PHONE_NUMBER_ID + "?fields=display_phone_number,verified_name,status,quality_rating,code_verification_status,platform_type,is_official_business_account,health_status")
+    out["waba_phone_numbers"] = g(waba + "/phone_numbers?fields=display_phone_number,status,quality_rating,code_verification_status,platform_type,health_status")
+    out["subscribed_apps"] = g(waba + "/subscribed_apps")
+    out["waba"] = g(waba + "?fields=id,name,account_review_status,business_verification_status,ownership_type,currency,timezone_id")
+    out["templates"] = g(waba + "/message_templates?fields=name,status,language,category&limit=20")
+    out["statuses_seen"] = list(_STATUS_LOG)[-10:]
+
+    act = request.args.get("act")
+    if act == "register":
+        try:
+            r = requests.post(f"{base}/{PHONE_NUMBER_ID}/register", headers=headers,
+                              json={"messaging_product": "whatsapp", "pin": request.args.get("pin", "123456")}, timeout=25)
+            out["register"] = {"code": r.status_code, "body": r.text[:600]}
+        except Exception as exc:
+            out["register"] = {"exception": str(exc)[:300]}
+    if act == "send":
+        try:
+            r = requests.post(f"{base}/{PHONE_NUMBER_ID}/messages", headers=headers,
+                              json={"messaging_product": "whatsapp", "recipient_type": "individual",
+                                    "to": request.args.get("to", ""), "type": "text",
+                                    "text": {"body": request.args.get("text", "diag")}}, timeout=25)
+            out["send"] = {"code": r.status_code, "body": r.text[:600]}
+            time.sleep(8)
+            out["statuses_after_send"] = list(_STATUS_LOG)[-6:]
+        except Exception as exc:
+            out["send"] = {"exception": str(exc)[:300]}
+    if act == "template":
+        try:
+            r = requests.post(f"{base}/{PHONE_NUMBER_ID}/messages", headers=headers,
+                              json={"messaging_product": "whatsapp", "to": request.args.get("to", ""),
+                                    "type": "template",
+                                    "template": {"name": request.args.get("name", "hello_world"),
+                                                 "language": {"code": request.args.get("lang", "en_US")}}}, timeout=25)
+            out["template"] = {"code": r.status_code, "body": r.text[:600]}
+            time.sleep(8)
+            out["statuses_after_template"] = list(_STATUS_LOG)[-6:]
+        except Exception as exc:
+            out["template"] = {"exception": str(exc)[:300]}
+    return Response(_json.dumps(out, ensure_ascii=False, default=str), mimetype="application/json")
+# ===== END TEMP DIAG =====
 
 
 if __name__ == "__main__":
